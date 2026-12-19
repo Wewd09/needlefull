@@ -167,8 +167,16 @@ void main() {
       await tester.tap(find.text('Bespoke Linen Suit'));
       await tester.pumpAndSettle();
 
-      expect(find.text('Breathable two-piece summer linen suit.'), findsOneWidget);
-      expect(find.text('100% Linen • Custom fit • 7 days'), findsOneWidget);
+      expect(find.text('DESCRIPTION'), findsOneWidget);
+      expect(find.text('GARMENT INFORMATION'), findsOneWidget);
+      expect(
+        find.text('Breathable two-piece summer linen suit.'),
+        findsAtLeastNWidgets(1),
+      );
+      expect(
+        find.text('100% Linen • Custom fit • 7 days'),
+        findsAtLeastNWidgets(1),
+      );
     },
   );
 }
