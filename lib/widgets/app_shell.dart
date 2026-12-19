@@ -6,6 +6,7 @@ import '../models/app_user.dart';
 import '../screens/edit_profile_screen.dart';
 import '../services/auth_service.dart';
 import '../services/theme_controller.dart';
+import 'extravagant_background.dart';
 
 class NavTab {
   final IconData icon;
@@ -258,9 +259,12 @@ class _AppShellState extends State<AppShell> {
           ),
         ),
       ),
-      body: IndexedStack(
-        index: _index,
-        children: [for (final t in widget.tabs) t.screen],
+      body: ExtravagantBackground(
+        subtle: true,
+        child: IndexedStack(
+          index: _index,
+          children: [for (final t in widget.tabs) t.screen],
+        ),
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
