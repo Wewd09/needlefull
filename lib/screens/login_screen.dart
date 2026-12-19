@@ -3,6 +3,10 @@ import 'package:firebase_core/firebase_core.dart';
 
 import '../models/app_user.dart';
 import '../services/auth_service.dart';
+import '../services/chat_service.dart';
+import '../services/order_service.dart';
+import '../services/product_service.dart';
+import '../services/team_service.dart';
 import 'admindashboard.dart';
 import 'customerdashboard.dart';
 import 'email_verification_screen.dart';
@@ -53,19 +57,6 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  static Widget _dashboardFor(AppUser? user) {
-    switch (user?.role) {
-      case 'admin':
-        return AdminDashboard(user: user!);
-      case 'employee':
-        return EmployeeDashboard(user: user!);
-      case 'customer':
-        return CustomerDashboard(user: user!);
-      default:
-        return const _NoRoleScreen();
-    }
-  }
-
   void _showError(String message) {
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text(message)));
@@ -103,7 +94,7 @@ class _LoginScreenState extends State<LoginScreen> {
       final user = await AuthService.signIn(email, password);
       if (!mounted) return;
       Navigator.of(context)
-          .push(MaterialPageRoute(builder: (_) => _dashboardFor(user)));
+          .push(MaterialPageRoute(builder: (_) => dashboardForRole(user)));
     } on UnverifiedEmailException {
       if (mounted) {
         Navigator.of(context).push(
@@ -201,6 +192,42 @@ class _LoginScreenState extends State<LoginScreen> {
         ),
       ),
     );
+  }
+}
+
+Widget dashboardForRole(
+  AppUser? user, {
+  CustomerOrderStreamFactory? orderStreamFactory,
+  OrderBackend? orderBackend,
+  ChatBackend? chatBackend,
+  TeamBackend? teamBackend,
+  ProductBackend? productBackend,
+}) {
+  switch (user?.role) {
+    case 'admin':
+      return AdminDashboard(
+        user: user!,
+        chatBackend: chatBackend,
+        teamBackend: teamBackend,
+        orderBackend: orderBackend,
+        productBackend: productBackend,
+      );
+    case 'employee':
+      return EmployeeDashboard(
+        user: user!,
+        chatBackend: chatBackend,
+        orderBackend: orderBackend,
+      );
+    case 'customer':
+      return CustomerDashboard(
+        user: user!,
+        orderStreamFactory: orderStreamFactory,
+        orderBackend: orderBackend,
+        chatBackend: chatBackend,
+        productBackend: productBackend,
+      );
+    default:
+      return const _NoRoleScreen();
   }
 }
 

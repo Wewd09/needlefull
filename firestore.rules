@@ -1,16 +1,520 @@
 rules_version = '2';
 
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID or email)
+// Fields:
+//   - uid: string (optional, <= 128 chars)
+//   - email: string (required for admin-managed users, 1..320 chars)
+//   - displayName: string (optional, <= 120 chars)
+//   - role: string (required, 'admin' | 'employee' | 'customer'; 'customer' on self-create; immutable on self-update)
+//   - jobTitle: string (optional, <= 80 chars)
+//   - phone: string (optional, <= 40 chars)
+//   - onShift: bool (optional)
+//   - activeOrders: int (optional, >= 0)
+//   - createdAt: timestamp (optional)
+//   - updatedAt: timestamp (optional)
+//
+// Collection: orders
+// Document ID: {orderId}
+// Fields:
+//   - customerEmail: string (immutable, must match auth token email on create)
+//   - itemName: string (immutable, 1..120 chars)
+//   - serviceType: string (immutable, 'alteration' | 'custom tailoring' | 'repair' | 'consultation')
+//   - dueDate: timestamp (immutable)
+//   - priority: string (immutable, 'low' | 'normal' | 'high')
+//   - notes: string (immutable, <= 2000 chars)
+//   - status: string ('Received' on create; 1..40 chars on employee/admin update)
+//   - createdAt: timestamp (immutable, == request.time on create)
+//   - assignedEmployeeId: string (optional, admin-only update, <= 128 chars)
+//   - assignedEmployeeName: string (optional, admin-only update, <= 120 chars)
+//   - assignedEmployeeEmail: string (optional, admin-only update, <= 320 chars)
+//   - onlinePaymentRequested: bool (optional, customer-only update)
+//   - onlinePaymentEnabled: bool (optional, employee/admin update)
+//   - gcashNumber: string (optional, employee/admin update, <= 40 chars)
+//   - gcashReceiptBase64: string (optional, customer-only update when onlinePaymentEnabled == true, <= 750000 chars)
+//   - gcashReferenceNumber: string (optional, customer-only update when onlinePaymentEnabled == true, <= 100 chars)
+//   - gcashReceiptUploadedAt: timestamp (optional, customer-only update when onlinePaymentEnabled == true)
+//
+// Collection: chat_profiles
+// Document ID: {userId} (Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, == request.auth.uid, <= 128 chars)
+//   - email: string (required, <= 320 chars)
+//   - displayName: string (required, <= 120 chars)
+//   - role: string (required, 'admin' | 'employee' | 'customer')
+//   - isOnline: bool (required)
+//   - lastSeen: timestamp (required)
+//
+// Collection: conversations
+// Document ID: {conversationId} (deterministic sorted uidA_uidB)
+// Fields:
+//   - participants: list<string> (required, immutable, size == 2, contains auth.uid)
+//   - participantNames: map (required, immutable, size <= 2)
+//   - participantEmails: map (required, immutable, size <= 2)
+//   - participantRoles: map (required, immutable, size <= 2)
+//   - lastMessage: string (required, <= 4000 chars)
+//   - lastMessageSenderId: string (required, <= 128 chars)
+//   - lastMessageAt: timestamp (required)
+//   - unreadCounts: map (required, size <= 2)
+//   - typing: map (required, size <= 2)
+//
+// Subcollection: conversations/{conversationId}/messages
+// Document ID: {messageId}
+// Fields:
+//   - senderId: string (required, immutable, == request.auth.uid on create, <= 128 chars)
+//   - senderName: string (required, immutable, 1..120 chars)
+//   - text: string (required, immutable, 1..4000 chars)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - readBy: list<string> (required, size 1..2, contains auth.uid)
+//
+// Collection: products
+// Document ID: {productId}
+// Fields:
+//   - name: string (required, 1..120 chars)
+//   - category: string (required, 1..40 chars)
+//   - price: number (required, >= 0)
+//   - description: string (required, <= 2000 chars)
+//   - garmentInfo: string (required, <= 500 chars)
+//   - imageBase64: string (required, <= 750000 chars)
+//   - isAvailable: bool (required)
+//   - createdBy: string (required, immutable, <= 320 chars)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required)
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+        || ('email' in request.auth.token
+          && exists(/databases/$(database)/documents/users/$(request.auth.token.email))
+          && get(/databases/$(database)/documents/users/$(request.auth.token.email)).data.role == 'admin')
+      );
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data)
+        || request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data)
+        || request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isParticipantInList(participants) {
+      return request.auth.uid in participants
+        || ('email' in request.auth.token && request.auth.token.email in participants);
+    }
+
+    function isConversationParticipant(conversationId) {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/conversations/$(conversationId))
+        && isParticipantInList(
+          get(/databases/$(database)/documents/conversations/$(conversationId)).data.participants
+        );
+    }
+
+    function isAssignedEmployee() {
+      return isAuthenticated() && (
+        ('assignedEmployeeId' in resource.data
+          && resource.data.assignedEmployeeId == request.auth.uid)
+        || ('assignedEmployeeEmail' in resource.data
+          && 'email' in request.auth.token
+          && resource.data.assignedEmployeeEmail == request.auth.token.email)
+      );
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidAdminManagedUser(data) {
+      return hasOnlyAllowedFields([
+          'uid',
+          'email',
+          'displayName',
+          'role',
+          'jobTitle',
+          'phone',
+          'onShift',
+          'activeOrders',
+          'createdAt',
+          'updatedAt'
+        ])
+        && hasRequiredFields([
+          'email',
+          'role'
+        ])
+        && data.email is string
+        && data.email.size() > 0
+        && data.email.size() <= 320
+        && data.role in ['admin', 'employee', 'customer']
+        && (!('uid' in data) || (data.uid is string && data.uid.size() <= 128))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('jobTitle' in data) || (data.jobTitle is string && data.jobTitle.size() <= 80))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && (!('onShift' in data) || data.onShift is bool)
+        && (!('activeOrders' in data) || (data.activeOrders is int && data.activeOrders >= 0))
+        && (!('createdAt' in data) || data.createdAt is timestamp)
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidChatProfile(data) {
+      return hasOnlyAllowedFields([
+          'uid',
+          'email',
+          'displayName',
+          'role',
+          'isOnline',
+          'lastSeen'
+        ])
+        && hasRequiredFields([
+          'uid',
+          'email',
+          'displayName',
+          'role',
+          'isOnline',
+          'lastSeen'
+        ])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid.size() > 0
+        && data.uid.size() <= 128
+        && data.email is string
+        && data.email.size() <= 320
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.role in ['admin', 'employee', 'customer']
+        && data.isOnline is bool
+        && data.lastSeen is timestamp;
+    }
+
+    function isValidConversation(data) {
+      return hasOnlyAllowedFields([
+          'participants',
+          'participantNames',
+          'participantEmails',
+          'participantRoles',
+          'lastMessage',
+          'lastMessageSenderId',
+          'lastMessageAt',
+          'unreadCounts',
+          'typing'
+        ])
+        && hasRequiredFields([
+          'participants',
+          'participantNames',
+          'participantEmails',
+          'participantRoles',
+          'lastMessage',
+          'lastMessageSenderId',
+          'lastMessageAt',
+          'unreadCounts',
+          'typing'
+        ])
+        && data.participants is list
+        && data.participants.size() == 2
+        && data.participants[0] is string
+        && data.participants[0].size() > 0
+        && data.participants[0].size() <= 128
+        && data.participants[1] is string
+        && data.participants[1].size() > 0
+        && data.participants[1].size() <= 128
+        && data.participantNames is map
+        && data.participantNames.size() <= 2
+        && data.participantEmails is map
+        && data.participantEmails.size() <= 2
+        && data.participantRoles is map
+        && data.participantRoles.size() <= 2
+        && data.lastMessage is string
+        && data.lastMessage.size() <= 4000
+        && data.lastMessageSenderId is string
+        && data.lastMessageSenderId.size() <= 128
+        && data.lastMessageAt is timestamp
+        && data.unreadCounts is map
+        && data.unreadCounts.size() <= 2
+        && data.typing is map
+        && data.typing.size() <= 2;
+    }
+
+    function isValidMessage(data) {
+      return hasOnlyAllowedFields([
+          'senderId',
+          'senderName',
+          'text',
+          'createdAt',
+          'readBy'
+        ])
+        && hasRequiredFields([
+          'senderId',
+          'senderName',
+          'text',
+          'createdAt',
+          'readBy'
+        ])
+        && data.senderId is string
+        && data.senderId.size() > 0
+        && data.senderId.size() <= 128
+        && data.senderName is string
+        && data.senderName.size() > 0
+        && data.senderName.size() <= 120
+        && data.text is string
+        && data.text.size() > 0
+        && data.text.size() <= 4000
+        && data.createdAt is timestamp
+        && data.readBy is list
+        && data.readBy.size() >= 1
+        && data.readBy.size() <= 2;
+    }
+
+    function isValidCustomerOrderUpdate(data) {
+      return data.diff(resource.data).affectedKeys().hasOnly([
+          'onlinePaymentRequested',
+          'gcashReceiptBase64',
+          'gcashReferenceNumber',
+          'gcashReceiptUploadedAt'
+        ])
+        && (!('onlinePaymentRequested' in data) || data.onlinePaymentRequested is bool)
+        && (!('gcashReceiptBase64' in data)
+          || (data.gcashReceiptBase64 is string && data.gcashReceiptBase64.size() <= 750000))
+        && (!('gcashReferenceNumber' in data)
+          || (data.gcashReferenceNumber is string && data.gcashReferenceNumber.size() <= 100))
+        && (!('gcashReceiptUploadedAt' in data) || data.gcashReceiptUploadedAt is timestamp)
+        && (!data.diff(resource.data).affectedKeys().hasAny([
+            'gcashReceiptBase64',
+            'gcashReferenceNumber',
+            'gcashReceiptUploadedAt'
+          ])
+          || ('onlinePaymentEnabled' in resource.data
+            && resource.data.onlinePaymentEnabled == true));
+    }
+
+    function isValidEmployeeOrderUpdate(data) {
+      return data.diff(resource.data).affectedKeys().hasOnly([
+          'onlinePaymentEnabled',
+          'gcashNumber',
+          'status'
+        ])
+        && (!('onlinePaymentEnabled' in data) || data.onlinePaymentEnabled is bool)
+        && (!('gcashNumber' in data)
+          || (data.gcashNumber is string && data.gcashNumber.size() <= 40))
+        && (!('status' in data)
+          || (data.status is string && data.status.size() > 0 && data.status.size() <= 40));
+    }
+
+    function isValidAdminOrderUpdate(data) {
+      return data.diff(resource.data).affectedKeys().hasOnly([
+          'assignedEmployeeId',
+          'assignedEmployeeName',
+          'assignedEmployeeEmail',
+          'onlinePaymentEnabled',
+          'gcashNumber',
+          'status'
+        ])
+        && (!('assignedEmployeeId' in data)
+          || (data.assignedEmployeeId is string && data.assignedEmployeeId.size() <= 128))
+        && (!('assignedEmployeeName' in data)
+          || (data.assignedEmployeeName is string && data.assignedEmployeeName.size() <= 120))
+        && (!('assignedEmployeeEmail' in data)
+          || (data.assignedEmployeeEmail is string && data.assignedEmployeeEmail.size() <= 320))
+        && (!('onlinePaymentEnabled' in data) || data.onlinePaymentEnabled is bool)
+        && (!('gcashNumber' in data)
+          || (data.gcashNumber is string && data.gcashNumber.size() <= 40))
+        && (!('status' in data)
+          || (data.status is string && data.status.size() > 0 && data.status.size() <= 40));
+    }
+
+    function isValidProduct(data) {
+      return hasOnlyAllowedFields([
+          'name',
+          'category',
+          'price',
+          'description',
+          'garmentInfo',
+          'imageBase64',
+          'isAvailable',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && hasRequiredFields([
+          'name',
+          'category',
+          'price',
+          'description',
+          'garmentInfo',
+          'imageBase64',
+          'isAvailable',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 120
+        && data.category is string
+        && data.category.size() > 0
+        && data.category.size() <= 40
+        && data.price is number
+        && data.price >= 0
+        && data.description is string
+        && data.description.size() <= 2000
+        && data.garmentInfo is string
+        && data.garmentInfo.size() <= 500
+        && data.imageBase64 is string
+        && data.imageBase64.size() <= 750000
+        && data.isAvailable is bool
+        && data.createdBy is string
+        && data.createdBy.size() <= 320
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
     match /users/{userId} {
-      allow read: if request.auth != null && request.auth.uid == userId;
+      allow read: if isAuthenticated();
+      allow create: if (isOwner(userId) && request.resource.data.role == 'customer')
+        || (isAdmin() && isValidAdminManagedUser(request.resource.data));
+      allow update: if (isOwner(userId) && request.resource.data.role == resource.data.role)
+        || (isAdmin() && isValidAdminManagedUser(request.resource.data));
+      allow delete: if isAdmin()
+        && userId != request.auth.uid
+        && (!('email' in request.auth.token) || userId != request.auth.token.email);
+    }
+
+    match /orders/{orderId} {
+      allow read: if isAuthenticated() && (
+        ('email' in request.auth.token && resource.data.customerEmail == request.auth.token.email)
+        || isAdmin()
+        || isAssignedEmployee()
+      );
       allow create: if request.auth != null
-        && request.auth.uid == userId
-        && request.resource.data.role == 'customer';
-      allow update: if request.auth != null
-        && request.auth.uid == userId
-        && request.resource.data.role == resource.data.role;
+        && request.resource.data.keys().hasOnly([
+          'customerEmail',
+          'itemName',
+          'serviceType',
+          'dueDate',
+          'priority',
+          'notes',
+          'status',
+          'createdAt'
+        ])
+        && request.resource.data.customerEmail == request.auth.token.email
+        && request.resource.data.itemName is string
+        && request.resource.data.itemName.size() > 0
+        && request.resource.data.itemName.size() <= 120
+        && request.resource.data.serviceType in [
+          'alteration',
+          'custom tailoring',
+          'repair',
+          'consultation'
+        ]
+        && request.resource.data.dueDate is timestamp
+        && request.resource.data.priority in ['low', 'normal', 'high']
+        && request.resource.data.notes is string
+        && request.resource.data.notes.size() <= 2000
+        && request.resource.data.status == 'Received'
+        && request.resource.data.createdAt == request.time;
+      allow update: if isAuthenticated() && (
+        ('email' in request.auth.token
+          && resource.data.customerEmail == request.auth.token.email
+          && isValidCustomerOrderUpdate(request.resource.data))
+        || (isAssignedEmployee()
+          && isValidEmployeeOrderUpdate(request.resource.data))
+        || (isAdmin()
+          && isValidAdminOrderUpdate(request.resource.data))
+      );
       allow delete: if false;
+    }
+
+    match /chat_profiles/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isOwner(userId)
+        && uidUnchanged()
+        && isValidChatProfile(request.resource.data);
+      allow update: if isOwner(userId)
+        && uidNotModified()
+        && isValidChatProfile(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /conversations/{conversationId} {
+      allow read: if isAuthenticated()
+        && isParticipantInList(resource.data.participants);
+      allow create: if isAuthenticated()
+        && request.auth.uid in request.resource.data.participants
+        && isValidConversation(request.resource.data);
+      allow update: if isAuthenticated()
+        && isParticipantInList(resource.data.participants)
+        && isValidConversation(request.resource.data)
+        && areImmutableFieldsUnchanged([
+          'participants',
+          'participantNames',
+          'participantEmails',
+          'participantRoles'
+        ]);
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow read: if isConversationParticipant(conversationId);
+        allow create: if isConversationParticipant(conversationId)
+          && isValidMessage(request.resource.data)
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && request.auth.uid in request.resource.data.readBy;
+        allow update: if isConversationParticipant(conversationId)
+          && isValidMessage(request.resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy'])
+          && request.auth.uid in request.resource.data.readBy;
+        allow delete: if false;
+      }
+    }
+
+    match /products/{productId} {
+      allow read: if isAuthenticated();
+      allow create: if isAdmin()
+        && isValidProduct(request.resource.data)
+        && request.resource.data.createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidProduct(request.resource.data)
+        && areImmutableFieldsUnchanged(['createdAt', 'createdBy']);
+      allow delete: if isAdmin();
     }
 
     match /{document=**} {

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../models/app_user.dart';
+import 'chat_service.dart';
 
 /// Firebase-backed authentication service.
 ///
@@ -21,8 +22,7 @@ class AuthService {
   static const String _temporaryPasswordKeyPrefix =
       'needlefull_registration_password_';
 
-  /// Signs in with email/password and returns the user's profile
-  /// (including their role), or null if the account has no user document.
+  /// Signs in with email/password and returns the user's role-bearing profile.
   ///
   /// Throws [UnverifiedEmailException] if the email hasn't been verified.
   static Future<AppUser?> signIn(String email, String password) async {
@@ -40,21 +40,18 @@ class AuthService {
         throw const UnverifiedEmailException();
       }
 
-      final uid = user.uid;
-      final docRef = _db.collection('users').doc(uid);
-      final doc = await docRef.get();
-      var data = doc.data();
-
-      // Verified account with no profile yet — treat as a new customer.
+      final data = await _findUserProfile(user);
       if (data == null) {
-        await docRef.set({
-          'email': user.email ?? email.trim(),
-          'role': 'customer',
-          'createdAt': FieldValue.serverTimestamp(),
-        });
-        data = {'email': user.email, 'role': 'customer'};
+        throw const AuthException(
+          'No Needlefull profile was found for this account. '
+          'Add a users profile with a role of customer, admin, or employee.',
+        );
       }
-      return AppUser.fromFirestore(user, data);
+      final appUser = _appUserFromProfile(user, data);
+      await FirebaseChatBackend.instance
+          .ensureUserProfile(appUser, isOnline: true)
+          .catchError((_) {});
+      return appUser;
     } on FirebaseAuthException catch (e) {
       throw AuthException(_friendlyAuthError(e));
     } on FirebaseException catch (e) {
@@ -212,9 +209,9 @@ class AuthService {
     if (!user.emailVerified) {
       throw const UnverifiedEmailException();
     }
-    final docRef = _db.collection('users').doc(user.uid);
-    final doc = await docRef.get();
-    if (!doc.exists) {
+    final profile = await _findUserProfile(user);
+    if (profile == null) {
+      final docRef = _db.collection('users').doc(user.uid);
       await docRef.set({
         'email': user.email,
         'role': 'customer',
@@ -236,13 +233,140 @@ class AuthService {
   static Future<AppUser?> currentUser() async {
     final user = _auth.currentUser;
     if (user == null) return null;
-    final doc = await _db.collection('users').doc(user.uid).get();
-    final data = doc.data();
-    if (data == null) return null;
-    return AppUser.fromFirestore(user, data);
+    final profile = await _findUserProfile(user);
+    if (profile == null) return null;
+    return _appUserFromProfile(user, profile);
   }
 
-  static Future<void> signOut() => _auth.signOut();
+  static Future<Map<String, dynamic>?> _findUserProfile(User user) async {
+    final users = _db.collection('users');
+    final uidDocument = await users.doc(user.uid).get();
+    if (uidDocument.exists) return uidDocument.data();
+
+    final email = user.email?.trim();
+    if (email == null || email.isEmpty) return null;
+
+    final emailDocument = await users.doc(email).get();
+    if (emailDocument.exists) return emailDocument.data();
+
+    final matches = await users.where('email', isEqualTo: email).limit(2).get();
+    if (matches.docs.length > 1) {
+      throw const AuthException(
+        'More than one Needlefull profile uses this email. '
+        'Ask an administrator to resolve the duplicate profiles.',
+      );
+    }
+    return matches.docs.isEmpty ? null : matches.docs.single.data();
+  }
+
+  static AppUser _appUserFromProfile(User user, Map<String, dynamic> data) {
+    final role = AppUser.normalizeRole(data['role']);
+    const supportedRoles = {'customer', 'admin', 'employee'};
+    if (!supportedRoles.contains(role)) {
+      throw const AuthException(
+        'This Needlefull profile has no supported role. '
+        'Set its role to customer, admin, or employee.',
+      );
+    }
+    return AppUser.fromFirestore(user, {...data, 'role': role});
+  }
+
+  static Future<void> signOut() async {
+    final uid = _auth.currentUser?.uid;
+    if (uid != null) {
+      await FirebaseChatBackend.instance
+          .setOnlineStatus(uid, false)
+          .catchError((_) {});
+    }
+    await _auth.signOut();
+  }
+
+  /// Updates the signed-in user's profile and credentials (name, phone,
+  /// profile photo, email, and/or password) and returns the updated [AppUser].
+  static Future<AppUser> updateUserCredentials({
+    required AppUser currentUser,
+    required String displayName,
+    required String email,
+    required String phone,
+    String? photoBase64,
+    String currentPassword = '',
+    String newPassword = '',
+  }) async {
+    final authUser = _auth.currentUser;
+    if (authUser == null) {
+      throw const AuthException('Sign in again before updating your profile.');
+    }
+
+    final trimmedName = displayName.trim();
+    final trimmedEmail = email.trim();
+    final trimmedPhone = phone.trim();
+    final wantsEmailChange =
+        trimmedEmail.isNotEmpty &&
+        trimmedEmail.toLowerCase() != (authUser.email ?? '').toLowerCase();
+    final wantsPasswordChange = newPassword.isNotEmpty;
+
+    try {
+      if (wantsEmailChange || wantsPasswordChange) {
+        if (currentPassword.isEmpty) {
+          throw const AuthException(
+            'Enter your current password to change your email or password.',
+          );
+        }
+        final currentEmail = authUser.email ?? currentUser.email;
+        await authUser.reauthenticateWithCredential(
+          EmailAuthProvider.credential(
+            email: currentEmail,
+            password: currentPassword,
+          ),
+        );
+      }
+
+      if (trimmedName != (authUser.displayName ?? '')) {
+        await authUser.updateDisplayName(trimmedName);
+      }
+      if (wantsEmailChange) {
+        await authUser.verifyBeforeUpdateEmail(trimmedEmail);
+      }
+      if (wantsPasswordChange) {
+        await authUser.updatePassword(newPassword);
+      }
+
+      final updates = <String, dynamic>{
+        'displayName': trimmedName,
+        'phone': trimmedPhone,
+        'updatedAt': FieldValue.serverTimestamp(),
+      };
+      if (photoBase64 != null) {
+        updates['photoBase64'] = photoBase64;
+      }
+
+      final users = _db.collection('users');
+      final uidDoc = await users.doc(authUser.uid).get();
+      if (uidDoc.exists) {
+        await users.doc(authUser.uid).update(updates);
+      } else {
+        final emailDoc = await users.doc(currentUser.email).get();
+        if (emailDoc.exists) {
+          await users.doc(currentUser.email).update(updates);
+        }
+      }
+
+      final updatedUser = currentUser.copyWith(
+        displayName: trimmedName,
+        phone: trimmedPhone,
+        photoBase64: photoBase64,
+      );
+      await FirebaseChatBackend.instance
+          .ensureUserProfile(updatedUser, isOnline: true)
+          .catchError((_) {});
+
+      return updatedUser;
+    } on FirebaseAuthException catch (e) {
+      throw AuthException(_friendlyAuthError(e));
+    } on FirebaseException catch (e) {
+      throw AuthException(e.message ?? 'Could not update profile.');
+    }
+  }
 
   static String? get currentEmail => _auth.currentUser?.email;
 

@@ -16,6 +16,11 @@ The temporary password is held only in device secure storage while setup is
 pending; it is never shown to the user. Registration can resume after reopening
 the app while the Firebase session and secure storage are still available.
 
+On login, the app reads `role` from `users/{uid}` first. If that document is
+not found, it tries a `users/{email}` document and then a `users` document with
+the matching `email` field. Supported roles are `customer`, `admin`, and
+`employee`; the value is trimmed and matched case-insensitively.
+
 ### Firebase setup
 
 1. In the Firebase Console for project `needlefull`, enable **Authentication →
@@ -34,3 +39,18 @@ the app while the Firebase session and secure storage are still available.
 
 No Resend account, Cloud Functions deployment, API key, or billing plan is
 needed for this verification-link flow.
+
+## Customer orders
+
+Customers can create tailoring orders from their dashboard. Orders are stored
+in the `orders` collection with the customer's Firebase Auth email as
+`customerEmail`; the app records `createdAt` using a Firestore server timestamp.
+The customer dashboard and **My orders** tab show orders matching the signed-in
+email. The Firestore rules in `firestore.rules` restrict customers to reading
+their own orders and creating orders for their own email.
+
+Review and deploy the rules for the `needlefull` Firebase project with:
+
+```powershell
+firebase deploy --project needlefull --only firestore:rules
+```
